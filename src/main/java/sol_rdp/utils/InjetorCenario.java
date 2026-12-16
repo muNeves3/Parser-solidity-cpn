@@ -4,6 +4,7 @@ import sol_rdp.cpn.Arco;
 import sol_rdp.cpn.Lugar;
 import sol_rdp.cpn.Transicao;
 import sol_rdp.rpc.RPCBuilder;
+import sol_rdp.solidity.EnumSolidity;
 import sol_rdp.solidity.FuncaoSolidity;
 import sol_rdp.solidity.ListasInfo;
 
@@ -18,11 +19,9 @@ public class InjetorCenario {
 
     /**
      * Lê o arquivo scenario.json gerado pela Etapa 1 (ou pelo Recorder do Remix)
-     * e injeta as marcas temporizadas (@1, @2, @3... com +++) nos lugares oráculo
-     * da RPC.
+     * e injeta as marcas temporizadas (@1, @2, @3... com +++) nos lugares oráculo da RPC.
      */
-    public static void aplicarCenario(String caminhoScenarioJson, RPCBuilder builder, ListasInfo info)
-            throws IOException {
+    public static void aplicarCenario(String caminhoScenarioJson, RPCBuilder builder, ListasInfo info) throws IOException {
         String json = new String(Files.readAllBytes(Paths.get(caminhoScenarioJson)));
 
         // 1. Mapeia "account{0}": "0x..." -> endereço real
@@ -32,27 +31,35 @@ public class InjetorCenario {
             contas.put(mAcc.group(1), mAcc.group(2));
         }
 
-        Map<String, Lugar> lugaresPorNome = new HashMap<>();
-        Map<String, List<String>> filasMarcasPorLugar = new LinkedHashMap<>();
+        Map<String, Lugar> lugaresPorNomeLower = new HashMap<>();
+        Map<String, List<String>> filasMarcasPorLugarLower = new LinkedHashMap<>();
         for (Lugar l : builder.getLugares()) {
-            lugaresPorNome.put(l.getName(), l);
-            filasMarcasPorLugar.put(l.getName(), new ArrayList<>());
+            String chaveLower = l.getName().toLowerCase();
+            lugaresPorNomeLower.put(chaveLower, l);
+            filasMarcasPorLugarLower.put(chaveLower, new ArrayList<>());
         }
 
-        // 2. Percorre cada transação gravada no scenario.json usando contagem
-        // balanceada de chaves
-        Matcher mHeader = Pattern.compile("\"timestamp\"\\s*:\\s*(\\d+)\\s*,\\s*\"record\"\\s*:\\s*\\{", Pattern.DOTALL)
-                .matcher(json);
+        // 2. Localiza o array "transactions": [ ... ] e extrai cada objeto {...} por chaves balanceadas
+        List<String> blocosTransacoes = extrairObjetosDoArrayTransactions(json);
 
         int contadorFallback = 0;
-        while (mHeader.find()) {
-            contadorFallback++;
-            int passo = Integer.parseInt(mHeader.group(1));
-            if (passo <= 0)
-                passo = contadorFallback;
+        boolean teveConstrutorNoCenario = false;
 
-            int indiceAbreChave = mHeader.end() - 1;
-            String blocoRecord = extrairBlocoBalanceado(json, indiceAbreChave);
+        for (String blocoTx : blocosTransacoes) {
+            contadorFallback++;
+
+            int passo = contadorFallback;
+            Matcher mTs = Pattern.compile("\"timestamp\"\\s*:\\s*(\\d+)").matcher(blocoTx);
+            if (mTs.find()) {
+                int tsLido = Integer.parseInt(mTs.group(1));
+                if (tsLido > 0) passo = tsLido;
+            }
+
+            String blocoRecord = blocoTx;
+            Matcher mRec = Pattern.compile("\"record\"\\s*:\\s*\\{").matcher(blocoTx);
+            if (mRec.find()) {
+                blocoRecord = extrairBlocoBalanceado(blocoTx, mRec.end() - 1);
+            }
 
             String tipo = extrairCampoString(blocoRecord, "type");
             String nomeFunc = extrairCampoString(blocoRecord, "name");
@@ -60,54 +67,69 @@ public class InjetorCenario {
             String valueRaw = extrairCampoString(blocoRecord, "value");
             List<String> paramsRaw = extrairArrayParametros(blocoRecord);
 
+            if (fromRaw.isEmpty()) {
+                fromRaw = "account{0}";
+            }
             String enderecoSender = contas.getOrDefault(fromRaw, fromRaw);
+
             boolean ehConstrutor = "constructor".equalsIgnoreCase(tipo)
                     || "constructor".equalsIgnoreCase(nomeFunc)
                     || "construtor".equalsIgnoreCase(nomeFunc);
+
+            if (ehConstrutor) {
+                teveConstrutorNoCenario = true;
+            }
 
             String nomeTransicaoRPC = ehConstrutor ? "construtor" : nomeFunc;
 
             // A) Marca no lugar de parâmetros (parconstrutor ou par<funcao>)
             if (ehConstrutor) {
-                if (filasMarcasPorLugar.containsKey("parconstrutor")) {
+                if (filasMarcasPorLugarLower.containsKey("parconstrutor")) {
                     if (paramsRaw.isEmpty()) {
-                        filasMarcasPorLugar.get("parconstrutor").add("1`true@" + passo);
+                        filasMarcasPorLugarLower.get("parconstrutor").add("1`true@" + passo);
                     } else {
                         FuncaoSolidity fConst = buscarFuncao("constructor", info);
-                        String token = formatarTokenParametros(paramsRaw, fConst);
-                        filasMarcasPorLugar.get("parconstrutor").add("1`" + token + "@" + passo);
+                        String token = formatarTokenParametros(paramsRaw, fConst, info);
+                        filasMarcasPorLugarLower.get("parconstrutor").add("1`" + token + "@" + passo);
                     }
                 }
             } else {
-                String nomeLugarPar = "par" + nomeFunc;
-                if (filasMarcasPorLugar.containsKey(nomeLugarPar)) {
+                String nomeLugarParLower = ("par" + nomeFunc).toLowerCase();
+                if (filasMarcasPorLugarLower.containsKey(nomeLugarParLower)) {
                     FuncaoSolidity f = buscarFuncao(nomeFunc, info);
-                    String token = formatarTokenParametros(paramsRaw, f);
-                    filasMarcasPorLugar.get(nomeLugarPar).add("1`" + token + "@" + passo);
+                    String token = formatarTokenParametros(paramsRaw, f, info);
+                    filasMarcasPorLugarLower.get(nomeLugarParLower).add("1`" + token + "@" + passo);
                 }
             }
 
             // B) Marca em msg.send (se a transição tiver arco vindo de msg.send)
             if (transicaoConsomeDeLugar(nomeTransicaoRPC, "msg.send", builder)) {
-                filasMarcasPorLugar.get("msg.send").add("1`\"" + enderecoSender + "\"@" + passo);
+                filasMarcasPorLugarLower.get("msg.send").add("1`\"" + enderecoSender + "\"@" + passo);
             }
 
             // C) Marca em msg.value (se a transição tiver arco vindo de msg.value)
             if (transicaoConsomeDeLugar(nomeTransicaoRPC, "msg.value", builder)) {
                 String valLimpo = (valueRaw == null || valueRaw.isEmpty()) ? "0" : valueRaw.replaceAll("[^0-9]", "");
-                if (valLimpo.isEmpty())
-                    valLimpo = "0";
-                filasMarcasPorLugar.get("msg.value").add("1`" + valLimpo + "@" + passo);
+                if (valLimpo.isEmpty()) valLimpo = "0";
+                filasMarcasPorLugarLower.get("msg.value").add("1`" + valLimpo + "@" + passo);
+            }
+        }
+
+        // Garante timestamp @0 em parconstrutor caso o cenário tenha sido gravado sem o deploy inicial
+        if (!teveConstrutorNoCenario && filasMarcasPorLugarLower.containsKey("parconstrutor")) {
+            Lugar lConst = lugaresPorNomeLower.get("parconstrutor");
+            if (lConst != null && "1`true".equals(lConst.getInitialMarking())) {
+                filasMarcasPorLugarLower.get("parconstrutor").add("1`true@0");
             }
         }
 
         // 3. Aplica os multiconjuntos temporizados (+++) nos lugares da RPC
         int lugaresPreenchidos = 0;
-        for (Map.Entry<String, List<String>> entry : filasMarcasPorLugar.entrySet()) {
+        for (Map.Entry<String, List<String>> entry : filasMarcasPorLugarLower.entrySet()) {
             List<String> marcas = entry.getValue();
-            if (!marcas.isEmpty() && lugaresPorNome.containsKey(entry.getKey())) {
+            if (!marcas.isEmpty() && lugaresPorNomeLower.containsKey(entry.getKey())) {
                 String initTimed = String.join(" +++\n", marcas);
-                lugaresPorNome.get(entry.getKey()).setInitialMarking(initTimed);
+                lugaresPorNomeLower.get(entry.getKey()).setInitialMarking(initTimed);
                 lugaresPreenchidos++;
             }
         }
@@ -116,11 +138,33 @@ public class InjetorCenario {
                 + contadorFallback + ") distribuidas em " + lugaresPreenchidos + " lugares.");
     }
 
-    /**
-     * Extrai o conteúdo interno de um objeto JSON {...} respeitando chaves
-     * aninhadas
-     * e ignorando chaves dentro de strings (como "account{0}").
-     */
+    private static List<String> extrairObjetosDoArrayTransactions(String json) {
+        List<String> objetos = new ArrayList<>();
+        Matcher mArr = Pattern.compile("\"transactions\"\\s*:\\s*\\[").matcher(json);
+        if (!mArr.find()) {
+            return objetos;
+        }
+
+        int i = mArr.end();
+        boolean emAspas = false;
+        while (i < json.length()) {
+            char c = json.charAt(i);
+            if (c == '"' && (i == 0 || json.charAt(i - 1) != '\\')) {
+                emAspas = !emAspas;
+            } else if (!emAspas) {
+                if (c == ']') {
+                    break;
+                } else if (c == '{') {
+                    String bloco = extrairBlocoBalanceado(json, i);
+                    objetos.add(bloco);
+                    i += bloco.length() + 1;
+                }
+            }
+            i++;
+        }
+        return objetos;
+    }
+
     private static String extrairBlocoBalanceado(String texto, int indiceAbreChave) {
         if (indiceAbreChave < 0 || indiceAbreChave >= texto.length() || texto.charAt(indiceAbreChave) != '{') {
             return "";
@@ -160,8 +204,7 @@ public class InjetorCenario {
                 break;
             }
         }
-        if (idLugar == null || idTrans == null)
-            return false;
+        if (idLugar == null || idTrans == null) return false;
 
         for (Arco a : builder.getArcos()) {
             if (a.getSourceId().equals(idLugar) && a.getTargetId().equals(idTrans)) {
@@ -171,7 +214,7 @@ public class InjetorCenario {
         return false;
     }
 
-    private static String formatarTokenParametros(List<String> valores, FuncaoSolidity func) {
+    private static String formatarTokenParametros(List<String> valores, FuncaoSolidity func, ListasInfo info) {
         List<String> tipos = new ArrayList<>();
         if (func != null && func.getParametros() != null) {
             tipos.addAll(func.getParametros().values());
@@ -180,9 +223,21 @@ public class InjetorCenario {
         List<String> formatados = new ArrayList<>();
         for (int i = 0; i < valores.size(); i++) {
             String v = valores.get(i).trim();
-            String t = (i < tipos.size()) ? tipos.get(i).toLowerCase() : "";
+            String tOrig = (i < tipos.size()) ? tipos.get(i).trim() : "";
+            String t = tOrig.toLowerCase();
 
-            if (t.startsWith("address") || t.equals("string") || v.startsWith("0x")) {
+            // Converte índices numéricos de enum (ex.: "0", "1") para o construtor SML (ex.: C1, Pizza)
+            EnumSolidity enumAlvo = buscarEnumPorTipo(tOrig, info);
+            if (enumAlvo != null) {
+                if (v.matches("\\d+")) {
+                    int idx = Integer.parseInt(v);
+                    if (idx >= 0 && idx < enumAlvo.getValores().size()) {
+                        v = enumAlvo.getValores().get(idx);
+                    }
+                } else if (v.contains(".")) {
+                    v = v.substring(v.lastIndexOf('.') + 1).trim();
+                }
+            } else if (t.startsWith("address") || t.equals("string") || v.startsWith("0x")) {
                 if (!v.startsWith("\"")) {
                     v = "\"" + v + "\"";
                 }
@@ -194,6 +249,19 @@ public class InjetorCenario {
             return formatados.get(0);
         }
         return "(" + String.join(", ", formatados) + ")";
+    }
+
+    private static EnumSolidity buscarEnumPorTipo(String tipoSol, ListasInfo info) {
+        if (tipoSol == null || tipoSol.isEmpty() || info == null || info.getEnums() == null) {
+            return null;
+        }
+        String limpo = tipoSol.contains(".") ? tipoSol.substring(tipoSol.lastIndexOf('.') + 1) : tipoSol;
+        for (EnumSolidity en : info.getEnums()) {
+            if (en.getNome().equalsIgnoreCase(limpo)) {
+                return en;
+            }
+        }
+        return null;
     }
 
     private static FuncaoSolidity buscarFuncao(String nome, ListasInfo info) {
