@@ -63,11 +63,17 @@ public class SolidityVisitor extends SolidityParserBaseVisitor<Object> {
         String tipoBruto = "";
         String tipo = "";
         String tipoIndice = "";
+        String tipoIndice2 = "";
+        boolean arrayDinamico = false;
 
         if (ctx.typeName() != null) {
             tipoBruto = ctx.typeName().getText().trim();
             tipoIndice = extrairTipoIndice(ctx.typeName());
+            tipoIndice2 = extrairTipoIndice2(ctx.typeName());
             tipo = extrairTipoValor(ctx.typeName());
+            if (tipoBruto.endsWith("[]") && ctx.typeName().mappingType() == null) {
+                arrayDinamico = true;
+            }
         }
 
         String visibilidade = "internal";
@@ -116,7 +122,7 @@ public class SolidityVisitor extends SolidityParserBaseVisitor<Object> {
         }
 
         if (!nome.isEmpty() && !tipo.isEmpty()) {
-            VariavelGlobal var = new VariavelGlobal(nome, tipo, visibilidade, valorInicial, tipoIndice);
+            VariavelGlobal var = new VariavelGlobal(nome, tipo, visibilidade, valorInicial, tipoIndice, tipoIndice2, arrayDinamico);
             info.adicionarVariavelGlobal(var);
         }
 
@@ -159,6 +165,20 @@ public class SolidityVisitor extends SolidityParserBaseVisitor<Object> {
             return "uint";
         }
 
+        return "";
+    }
+
+    private String extrairTipoIndice2(SolidityParser.TypeNameContext typeNameCtx) {
+        if (typeNameCtx == null) {
+            return "";
+        }
+        SolidityParser.MappingTypeContext outer = typeNameCtx.mappingType();
+        if (outer != null && outer.typeName() != null && outer.typeName().mappingType() != null) {
+            SolidityParser.MappingTypeContext inner = outer.typeName().mappingType();
+            if (inner.mappingKeyType() != null) {
+                return inner.mappingKeyType().getText().trim();
+            }
+        }
         return "";
     }
 

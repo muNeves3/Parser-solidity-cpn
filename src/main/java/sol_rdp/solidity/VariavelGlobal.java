@@ -6,21 +6,26 @@ public class VariavelGlobal {
     private String visibilidade;
     private String valorInicial;
     private String tipoIndice;
+    private String tipoIndice2;
+    private boolean arrayDinamico;
 
     public VariavelGlobal(String nome, String tipo, String visibilidade, String valorInicial, String tipoIndice) {
+        this(nome, tipo, visibilidade, valorInicial, tipoIndice, "", false);
+    }
+
+    public VariavelGlobal(String nome, String tipo, String visibilidade, String valorInicial,
+            String tipoIndice, String tipoIndice2, boolean arrayDinamico) {
         this.nome = nome;
         this.tipo = tipo;
         this.visibilidade = visibilidade;
         this.valorInicial = valorInicial;
         this.tipoIndice = tipoIndice;
+        this.tipoIndice2 = tipoIndice2 != null ? tipoIndice2 : "";
+        this.arrayDinamico = arrayDinamico;
     }
 
     public VariavelGlobal(String nome, String tipo, String visibilidade) {
-        this.nome = nome;
-        this.tipo = tipo;
-        this.visibilidade = visibilidade;
-        this.valorInicial = "";
-        this.tipoIndice = "";
+        this(nome, tipo, visibilidade, "", "", "", false);
     }
 
     public String getNome() {
@@ -61,6 +66,27 @@ public class VariavelGlobal {
 
     public void setTipoIndice(String tipoIndice) {
         this.tipoIndice = tipoIndice;
+    }
+
+    public String getTipoIndice2() {
+        return tipoIndice2;
+    }
+
+    public void setTipoIndice2(String tipoIndice2) {
+        this.tipoIndice2 = tipoIndice2 != null ? tipoIndice2 : "";
+    }
+
+    public boolean isArrayDinamico() {
+        return arrayDinamico;
+    }
+
+    public void setArrayDinamico(boolean arrayDinamico) {
+        this.arrayDinamico = arrayDinamico;
+    }
+
+    public boolean isMapeamento2D() {
+        return tipoIndice != null && !tipoIndice.trim().isEmpty()
+                && tipoIndice2 != null && !tipoIndice2.trim().isEmpty();
     }
 
     @Override

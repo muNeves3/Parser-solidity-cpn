@@ -7,6 +7,7 @@ import sol_rdp.rpc.GerenciadorVariaveis;
 import sol_rdp.rpc.RPCBuilder;
 import sol_rdp.solidity.EnumSolidity;
 import sol_rdp.solidity.ListasInfo;
+import sol_rdp.solidity.StructSolidity;
 
 import java.io.File;
 import java.io.FileWriter;
@@ -19,10 +20,8 @@ import java.util.regex.Pattern;
 public class ExportadorCPN {
 
     private int cpnIdCounter = 1412300000;
-    private String nomeContrato = "";
 
-    public ExportadorCPN(String nomeContrato) {
-        this.nomeContrato = nomeContrato;
+    public ExportadorCPN() {
     }
 
     private String nextCpnId() {
@@ -65,8 +64,6 @@ public class ExportadorCPN {
             arquivo.getParentFile().mkdirs();
         }
 
-        // Mapeia IDs internos (P1, T10, A14) para IDs numéricos estritos do CPN Tools
-        // (ID1412...)
         Map<String, String> mapaIdsXML = new HashMap<>();
         for (Lugar l : lugares) {
             mapaIdsXML.put(l.getId(), nextCpnId());
@@ -86,16 +83,13 @@ public class ExportadorCPN {
             out.println("  <generator tool=\"CPN Tools\" version=\"4.0.1\" format=\"6\"/>");
             out.println("  <cpnet>");
 
-            // 1. Globbox completo no padrão do CPN Tools 4.0.1
             escreverGlobbox(out, lugares, transicoes, arcos, gerenciadoresLocais, variavelListaPorVar, tipoListaPorVar,
                     info);
 
-            // 2. Página da Rede de Petri
             String pageId = "ID6";
-            String pageName = (info != null && info.getNomeContrato() != null && !info.getNomeContrato().isEmpty()
-                    && !this.nomeContrato.isEmpty())
-                            ? info.getNomeContrato()
-                            : "New Page";
+            String pageName = (info != null && info.getNomeContrato() != null && !info.getNomeContrato().isEmpty())
+                    ? info.getNomeContrato()
+                    : "New Page";
 
             out.println("    <page id=\"" + pageId + "\">");
             out.println("      <pageattr name=\"" + escaparXML(pageName) + "\"/>");
@@ -134,16 +128,13 @@ public class ExportadorCPN {
             out.println("      <constraints/>");
             out.println("    </page>");
 
-            // 3. Instância da página
             String instanceId = "ID2149";
             out.println("    <instances>");
             out.println("      <instance id=\"" + instanceId + "\" page=\"" + pageId + "\"/>");
             out.println("    </instances>");
 
-            // 4. Opções padrão do simulador CPN Tools
             escreverOptionsPadrao(out);
 
-            // 5. Binders para abrir a folha da rede na interface gráfica
             out.println("    <binders>");
             out.println("      <cpnbinder id=\"ID2222\" x=\"256\" y=\"8\" width=\"1200\" height=\"800\">");
             out.println("        <sheets>");
@@ -178,9 +169,16 @@ public class ExportadorCPN {
             Map<String, String> tipoListaPorVar,
             ListasInfo info) {
 
+        boolean modoTemporal = false;
+        for (Lugar l : lugares) {
+            if (l.getInitialMarking() != null && l.getInitialMarking().contains("@")) {
+                modoTemporal = true;
+                break;
+            }
+        }
+
         out.println("    <globbox>");
 
-        // Bloco 1: Standard priorities
         out.println("      <block id=\"" + nextCpnId() + "\">");
         out.println("        <id>Standard priorities</id>");
         out.println("        <ml id=\"" + nextCpnId() + "\">val P_HIGH = 100;");
@@ -194,38 +192,45 @@ public class ExportadorCPN {
         out.println("        </ml>");
         out.println("      </block>");
 
-        // Bloco 2: Standard declarations
         out.println("      <block id=\"ID1\">");
         out.println("        <id>Standard declarations</id>");
-        escreverColorBase(out, "ID85042", "UNIT", "unit", "colset UNIT = unit;");
-        escreverColorBase(out, "ID4", "BOOL", "bool", null);
-        escreverColorBase(out, "ID3", "INT", "int", null);
-        escreverColorBase(out, nextCpnId(), "INTINF", "intinf", "colset INTINF = intinf;");
-        escreverColorBase(out, nextCpnId(), "TIME", "time", "colset TIME = time;");
-        escreverColorBase(out, nextCpnId(), "REAL", "real", "colset REAL = real;");
-        escreverColorBase(out, "ID5", "STRING", "string", null);
+        escreverColorBase(out, "ID85042", "UNIT", "unit", "colset UNIT = unit;", false);
+        escreverColorBase(out, "ID4", "BOOL", "bool", null, modoTemporal);
+        escreverColorBase(out, "ID3", "INT", "int", null, false);
+        escreverColorBase(out, nextCpnId(), "INTINF", "intinf", "colset INTINF = intinf;", false);
+        escreverColorBase(out, nextCpnId(), "TIME", "time", "colset TIME = time;", false);
+        escreverColorBase(out, nextCpnId(), "REAL", "real", "colset REAL = real;", false);
+        escreverColorBase(out, "ID5", "STRING", "string", null, modoTemporal);
 
-        // Tipos primitivos do Solidity
-        escreverColorBase(out, nextCpnId(), "ADDRESS", "string", "colset ADDRESS = string;");
-        escreverColorBase(out, nextCpnId(), "UINT", "int", "colset UINT = int;");
+        escreverColorBase(out, nextCpnId(), "ADDRESS", "string", "colset ADDRESS = string;", modoTemporal);
+        escreverColorBase(out, nextCpnId(), "UINT", "int", "colset UINT = int;", modoTemporal);
 
-        // Enums do contrato
         if (info != null && info.getEnums() != null) {
             for (EnumSolidity en : info.getEnums()) {
-                escreverColorEnum(out, en.getNome().toUpperCase(), en.getValores());
+                escreverColorEnum(out, en.getNome().toUpperCase(), en.getValores(), modoTemporal);
+                escreverFuncaoOrdEnum(out, en.getNome().toUpperCase(), en.getValores());
             }
         }
 
-        // Coleta primeiro todas as listas (<TI>_LIST) e depois todos os produtos (que
-        // podem depender das listas)
+        if (info != null && info.getStructs() != null) {
+            for (StructSolidity st : info.getStructs()) {
+                List<String> tiposCamposSML = new ArrayList<>();
+                for (String tCampo : st.getCampos().values()) {
+                    tiposCamposSML.add(RPCBuilder.mapearTipoPrimitivoSML(tCampo));
+                }
+                if (!tiposCamposSML.isEmpty()) {
+                    escreverColorProduct(out, st.getNome().toUpperCase(), tiposCamposSML, modoTemporal);
+                }
+            }
+        }
+
         Set<String> listasDeclaradas = new LinkedHashSet<>();
         Set<String> produtosSimples = new LinkedHashSet<>();
         Set<String> produtosDeListas = new LinkedHashSet<>();
 
         for (Lugar l : lugares) {
             String cs = l.getColorSet();
-            if (cs == null || cs.isEmpty())
-                continue;
+            if (cs == null || cs.isEmpty()) continue;
 
             if (cs.contains("x")) {
                 String[] partes = cs.split("x");
@@ -250,23 +255,45 @@ public class ExportadorCPN {
             listasDeclaradas.addAll(tipoListaPorVar.values());
         }
 
-        // 1º Declara produtos de tipos simples (ex: ADDRESSxUINT, UINTxUINT)
         for (String prod : produtosSimples) {
-            escreverColorProduct(out, prod, Arrays.asList(prod.split("x")));
+            escreverColorProduct(out, prod, Arrays.asList(prod.split("x")), modoTemporal);
         }
 
-        // 2º Declara tipos de listas (ex: ADDRESS_LIST, UINT_LIST)
+        // Declara produtos auxiliares PAIR_<T1>_<T2> para listas de chaves 2D (ex.: PAIR_UINT_UINT_LIST)
+        Set<String> paresDeclarados = new LinkedHashSet<>();
+        for (String tipoLista : listasDeclaradas) {
+            String tipoElem = tipoLista.replace("_LIST", "");
+            if (tipoElem.startsWith("PAIR_") && !paresDeclarados.contains(tipoElem)) {
+                String resto = tipoElem.substring("PAIR_".length());
+                String[] comps = resto.split("_");
+                if (comps.length == 2) {
+                    escreverColorProduct(out, tipoElem, Arrays.asList(comps[0], comps[1]), false);
+                    paresDeclarados.add(tipoElem);
+                }
+            }
+        }
+
         for (String tipoLista : listasDeclaradas) {
             String tipoElem = tipoLista.replace("_LIST", "");
             escreverColorList(out, tipoLista, tipoElem);
         }
 
-        // 3º Declara produtos de listas (ex: ADDRESS_LISTxUINT_LIST)
         for (String prodLista : produtosDeListas) {
-            escreverColorProduct(out, prodLista, Arrays.asList(prodLista.split("x")));
+            escreverColorProduct(out, prodLista, Arrays.asList(prodLista.split("x")), false);
         }
 
-        // 4º Declara todas as variáveis SML usadas nos arcos e nas guardas
+        boolean usaHelpersLista = false;
+        for (Arco a : arcos) {
+            if (a.getExpression() != null
+                    && (a.getExpression().contains("remove_swap") || a.getExpression().contains("sml_append"))) {
+                usaHelpersLista = true;
+                break;
+            }
+        }
+        if (usaHelpersLista) {
+            escreverFuncoesRemoveSwap(out);
+        }
+
         Map<String, String> todasVariaveis = new LinkedHashMap<>();
         if (gerenciadoresLocais != null) {
             for (GerenciadorVariaveis gv : gerenciadoresLocais.values()) {
@@ -279,7 +306,7 @@ public class ExportadorCPN {
             }
         }
 
-        inferirVariaveisDosArcos(lugares, arcos, todasVariaveis);
+        inferirVariaveisDosArcos(lugares, arcos, todasVariaveis, info);
 
         for (Map.Entry<String, String> vEntry : todasVariaveis.entrySet()) {
             escreverVarDecl(out, vEntry.getKey(), vEntry.getValue());
@@ -290,7 +317,25 @@ public class ExportadorCPN {
     }
 
     private void inferirVariaveisDosArcos(
-            List<Lugar> lugares, List<Arco> arcos, Map<String, String> todasVariaveis) {
+            List<Lugar> lugares, List<Arco> arcos, Map<String, String> todasVariaveis, ListasInfo info) {
+
+        Set<String> reservados = new HashSet<>(Arrays.asList(
+                "UNIT", "BOOL", "INT", "INTINF", "TIME", "REAL", "STRING", "ADDRESS", "UINT",
+                "TRUE", "FALSE", "P_HIGH", "P_NORMAL", "P_LOW"));
+        if (info != null && info.getEnums() != null) {
+            for (EnumSolidity en : info.getEnums()) {
+                reservados.add(en.getNome().toUpperCase());
+                reservados.add("ord_" + en.getNome().toUpperCase());
+                for (String val : en.getValores()) {
+                    reservados.add(val);
+                }
+            }
+        }
+        if (info != null && info.getStructs() != null) {
+            for (StructSolidity st : info.getStructs()) {
+                reservados.add(st.getNome().toUpperCase());
+            }
+        }
 
         Map<String, Lugar> mapaLugares = new HashMap<>();
         for (Lugar l : lugares) {
@@ -307,18 +352,24 @@ public class ExportadorCPN {
                 continue;
 
             String corLugar = lugar.getColorSet();
-            String expr = a.getExpression();
-            if (expr == null || corLugar == null)
+            String exprBruta = a.getExpression();
+            if (exprBruta == null || corLugar == null)
                 continue;
+
+            // Ignora strings literais e chamadas de função ord_<ENUM>
+            String expr = exprBruta
+                    .replaceAll("\"[^\"]*\"", "\"\"")
+                    .replaceAll("\\bord_[A-Z0-9_]+\\b", "");
 
             if (corLugar.endsWith("_LIST") && !corLugar.contains("x")) {
                 String tipoElem = corLugar.replace("_LIST", "");
                 Matcher m = padraoIdent.matcher(expr);
                 while (m.find()) {
                     String v = m.group(1);
+                    if (reservados.contains(v)) continue;
                     if (v.startsWith("L")) {
                         todasVariaveis.putIfAbsent(v, corLugar);
-                    } else {
+                    } else if (!tipoElem.startsWith("PAIR_")) {
                         todasVariaveis.putIfAbsent(v, tipoElem);
                     }
                 }
@@ -333,10 +384,11 @@ public class ExportadorCPN {
                         Matcher m = padraoIdent.matcher(elems[i]);
                         while (m.find()) {
                             String v = m.group(1);
+                            if (reservados.contains(v)) continue;
                             if (tipoComp.endsWith("_LIST")) {
                                 if (v.startsWith("L")) {
                                     todasVariaveis.putIfAbsent(v, tipoComp);
-                                } else {
+                                } else if (!tipoComp.startsWith("PAIR_")) {
                                     todasVariaveis.putIfAbsent(v, tipoComp.replace("_LIST", ""));
                                 }
                             } else {
@@ -348,32 +400,74 @@ public class ExportadorCPN {
             } else {
                 Matcher m = padraoIdent.matcher(expr);
                 while (m.find()) {
-                    todasVariaveis.putIfAbsent(m.group(1), corLugar);
+                    String v = m.group(1);
+                    if (reservados.contains(v)) continue;
+                    todasVariaveis.putIfAbsent(v, corLugar);
                 }
             }
         }
     }
 
-    private void escreverColorBase(PrintWriter out, String id, String nome, String tagTipo, String layout) {
+    private void escreverColorBase(PrintWriter out, String id, String nome, String tagTipo, String layout, boolean timed) {
         out.println("        <color id=\"" + id + "\">");
         out.println("          <id>" + nome + "</id>");
+        if (timed) {
+            out.println("          <timed/>");
+        }
         out.println("          <" + tagTipo + "/>");
         if (layout != null) {
-            out.println("          <layout>" + layout + "</layout>");
+            String layoutFinal = timed ? layout.replace(";", " timed;") : layout;
+            out.println("          <layout>" + layoutFinal + "</layout>");
+        } else if (timed) {
+            out.println("          <layout>colset " + nome + " = " + tagTipo + " timed;</layout>");
         }
         out.println("        </color>");
     }
 
-    private void escreverColorEnum(PrintWriter out, String nome, List<String> valores) {
+    private void escreverColorEnum(PrintWriter out, String nome, List<String> valores, boolean timed) {
         out.println("        <color id=\"" + nextCpnId() + "\">");
         out.println("          <id>" + nome + "</id>");
+        if (timed) {
+            out.println("          <timed/>");
+        }
         out.println("          <enum>");
         for (String v : valores) {
             out.println("            <id>" + v + "</id>");
         }
         out.println("          </enum>");
-        out.println("          <layout>colset " + nome + " = with " + String.join(" | ", valores) + ";</layout>");
+        String sufixo = timed ? " timed;" : ";";
+        out.println("          <layout>colset " + nome + " = with " + String.join(" | ", valores) + sufixo + "</layout>");
         out.println("        </color>");
+    }
+
+    private void escreverFuncaoOrdEnum(PrintWriter out, String nomeEnum, List<String> valores) {
+        if (valores == null || valores.isEmpty()) return;
+        StringBuilder sb = new StringBuilder();
+        sb.append("fun ord_").append(nomeEnum);
+        for (int i = 0; i < valores.size(); i++) {
+            if (i > 0) sb.append(" | ord_").append(nomeEnum);
+            sb.append(" ").append(valores.get(i)).append(" = ").append(i);
+        }
+        sb.append(";");
+        String code = sb.toString();
+        out.println("        <ml id=\"" + nextCpnId() + "\">" + escaparXML(code));
+        out.println("          <layout>" + escaparXML(code) + "</layout>");
+        out.println("        </ml>");
+    }
+
+    private void escreverFuncoesRemoveSwap(PrintWriter out) {
+        String[] funcoes = {
+                "fun sml_append [] ys = ys | sml_append (h::t) ys = h :: sml_append t ys;",
+                "fun sml_last [y] = y | sml_last (_::t) = sml_last t;",
+                "fun sml_init [] = [] | sml_init [_] = [] | sml_init (h::t) = h :: sml_init t;",
+                "fun sml_rep _ _ [] = [] | sml_rep x v (h::t) = if h = x then v :: t else h :: sml_rep x v t;",
+                "fun remove_swap x [] = [] | remove_swap x [y] = if y = x then [] else [y] | remove_swap x xs = if not (mem xs x) then xs else let val last = sml_last xs val init = sml_init xs in if mem init x then sml_rep x last init else init end;"
+        };
+        for (String code : funcoes) {
+            out.println("        <ml id=\"" + nextCpnId() + "\">" + escaparXML(code));
+            out.println("          <layout>" + escaparXML(code) + "</layout>");
+            out.println("        </ml>");
+        }
     }
 
     private void escreverColorList(PrintWriter out, String nomeLista, String tipoElemento) {
@@ -386,16 +480,19 @@ public class ExportadorCPN {
         out.println("        </color>");
     }
 
-    private void escreverColorProduct(PrintWriter out, String nomeProduto, List<String> componentes) {
+    private void escreverColorProduct(PrintWriter out, String nomeProduto, List<String> componentes, boolean timed) {
         out.println("        <color id=\"" + nextCpnId() + "\">");
         out.println("          <id>" + nomeProduto + "</id>");
+        if (timed) {
+            out.println("          <timed/>");
+        }
         out.println("          <product>");
         for (String c : componentes) {
             out.println("            <id>" + c + "</id>");
         }
         out.println("          </product>");
-        out.println("          <layout>colset " + nomeProduto + " = product " + String.join(" * ", componentes)
-                + ";</layout>");
+        String sufixo = timed ? " timed;" : ";";
+        out.println("          <layout>colset " + nomeProduto + " = product " + String.join(" * ", componentes) + sufixo + "</layout>");
         out.println("        </color>");
     }
 

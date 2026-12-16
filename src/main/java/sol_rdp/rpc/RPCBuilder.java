@@ -6,6 +6,8 @@ import sol_rdp.cpn.Transicao;
 import sol_rdp.solidity.*;
 
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class RPCBuilder {
 
@@ -17,13 +19,37 @@ public class RPCBuilder {
     private int idCounter;
     private Map<String, GerenciadorVariaveis> gerenciadoresLocais;
 
-    // Metadados das variáveis indexadas para o lugar consolidado chaves_init (Opção
-    // A)
+    // Metadados das variáveis indexadas para o lugar consolidado chaves_init
     private List<VariavelGlobal> variaveisIndexadas;
     private Map<String, Integer> indiceVariavelNaTupla; // nomeVar -> i (0..k-1)
     private Map<String, String> variavelListaPorVar; // nomeVar -> "L1", "L2", ...
-    private Map<String, String> tipoListaPorVar; // nomeVar -> "ADDRESS_LIST", "UINT_LIST", ...
+    private Map<String, String> tipoListaPorVar; // nomeVar -> "ADDRESS_LIST", "UINT_LIST", "PAIR_UINT_UINT_LIST"
     private Lugar lugarChavesInit;
+
+    // Metadados de acessos 2D (ex.: pedidosParaCozinha[uint8(c)][uint8(p)]) para subrede init sob demanda
+    private List<Acesso2D> acessos2D;
+
+    // Conjunto de variáveis de estado modeladas como lista dinâmica (ex.: Comanda[] com push/pop)
+    private Set<String> arraysDinamicosLista;
+
+    private static class Acesso2D {
+        final String nomeVar;
+        final String idTransicao;
+        final String exprIdx1SML;
+        final String exprIdx2SML;
+        final Set<String> varsUsadas;
+        final Map<String, String> tiposVars;
+
+        Acesso2D(String nomeVar, String idTransicao, String exprIdx1SML, String exprIdx2SML,
+                Set<String> varsUsadas, Map<String, String> tiposVars) {
+            this.nomeVar = nomeVar;
+            this.idTransicao = idTransicao;
+            this.exprIdx1SML = exprIdx1SML;
+            this.exprIdx2SML = exprIdx2SML;
+            this.varsUsadas = varsUsadas;
+            this.tiposVars = tiposVars;
+        }
+    }
 
     public RPCBuilder() {
         this.lugares = new ArrayList<>();
@@ -37,6 +63,8 @@ public class RPCBuilder {
         this.indiceVariavelNaTupla = new LinkedHashMap<>();
         this.variavelListaPorVar = new LinkedHashMap<>();
         this.tipoListaPorVar = new LinkedHashMap<>();
+        this.acessos2D = new ArrayList<>();
+        this.arraysDinamicosLista = new LinkedHashSet<>();
     }
 
     private String proximoId(String prefixo) {
@@ -60,8 +88,29 @@ public class RPCBuilder {
                 || func.getNome().equalsIgnoreCase("construtor");
     }
 
+    private boolean ehFuncaoSomenteLeitura(FuncaoSolidity func) {
+        if (func == null || ehFuncaoConstrutora(func)) {
+            return false;
+        }
+        List<String> mods = func.getModifiers();
+        if (mods == null) {
+            return false;
+        }
+        for (String m : mods) {
+            if ("view".equalsIgnoreCase(m) || "pure".equalsIgnoreCase(m)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean ehArrayDinamicoLista(VariavelGlobal var) {
+        return var != null && this.arraysDinamicosLista.contains(var.getNome());
+    }
+
     public void construirRPC(ListasInfo info) {
         normalizarVariaveisGlobais(info);
+        detectarArraysDinamicosLista(info);
         garantirExistenciaConstrutor(info);
         criarLugaresVariaveis(info);
         criarLugaresOraculos(info);
@@ -69,6 +118,21 @@ public class RPCBuilder {
         criarArcosFluxoDados(info);
         criarArcosDeChamadas(info);
         criarSubredeInicializacaoSobDemanda(info);
+    }
+
+    private void detectarArraysDinamicosLista(ListasInfo info) {
+        for (VariavelGlobal var : info.getVariaveisGlobais()) {
+            if (!var.isArrayDinamico()) {
+                continue;
+            }
+            for (OperacaoSolidity op : info.getOperacoes()) {
+                if (op.getVariavelDestino().equals(var.getNome())
+                        && ("PUSH".equals(op.getOperador()) || "POP".equals(op.getOperador()))) {
+                    this.arraysDinamicosLista.add(var.getNome());
+                    break;
+                }
+            }
+        }
     }
 
     private void normalizarVariaveisGlobais(ListasInfo info) {
@@ -81,6 +145,9 @@ public class RPCBuilder {
             String tipoIndice = (var.getTipoIndice() != null) ? var.getTipoIndice().trim() : "";
 
             if (tipo.contains("[")) {
+                if (tipo.endsWith("[]")) {
+                    var.setArrayDinamico(true);
+                }
                 String tipoBase = tipo.substring(0, tipo.indexOf('[')).trim();
                 var.setTipo(tipoBase);
                 if (tipoIndice.isEmpty()) {
@@ -157,14 +224,21 @@ public class RPCBuilder {
             this.lugares.add(lugar);
             this.lugaresVariaveis.put(var.getNome(), lugar);
 
-            if (ehVariavelIndexada(var)) {
+            if (ehVariavelIndexada(var) && !ehArrayDinamicoLista(var)) {
                 int pos = variaveisIndexadas.size();
                 variaveisIndexadas.add(var);
                 indiceVariavelNaTupla.put(var.getNome(), pos);
 
                 String varLista = "L" + idxLista++;
-                String tipoIndiceSML = mapearTipoPrimitivoSML(var.getTipoIndice());
-                String tipoListaSML = tipoIndiceSML + "_LIST";
+                String tipoListaSML;
+                if (var.isMapeamento2D()) {
+                    String t1 = mapearTipoPrimitivoSML(var.getTipoIndice());
+                    String t2 = mapearTipoPrimitivoSML(var.getTipoIndice2());
+                    tipoListaSML = "PAIR_" + t1 + "_" + t2 + "_LIST";
+                } else {
+                    String tipoIndiceSML = mapearTipoPrimitivoSML(var.getTipoIndice());
+                    tipoListaSML = tipoIndiceSML + "_LIST";
+                }
 
                 variavelListaPorVar.put(var.getNome(), varLista);
                 tipoListaPorVar.put(var.getNome(), tipoListaSML);
@@ -184,15 +258,19 @@ public class RPCBuilder {
         }
     }
 
-    /**
-     * Passo 1b: Cria os lugares de parâmetros das funções, parconstrutor e lugares
-     * oráculo (msg.send e msg.value).
-     */
     public void criarLugaresOraculos(ListasInfo info) {
         boolean usaMsgSender = false;
         boolean usaMsgValue = false;
 
+        Set<String> funcoesAtivas = new HashSet<>();
+        for (FuncaoSolidity f : info.getFuncoes()) {
+            if (!ehFuncaoSomenteLeitura(f)) {
+                funcoesAtivas.add(f.getNome());
+            }
+        }
+
         for (OperacaoSolidity op : info.getOperacoes()) {
+            if (!funcoesAtivas.contains(op.getNomeFuncao())) continue;
             String textoOp = op.getVariavelDestino() + " " + op.getOperador() + " " + op.getOperandos().toString();
             if (textoOp.contains("msg.sender"))
                 usaMsgSender = true;
@@ -200,6 +278,7 @@ public class RPCBuilder {
                 usaMsgValue = true;
         }
         for (Condicional cond : info.getCondicionais()) {
+            if (!funcoesAtivas.contains(cond.getNomeFuncao())) continue;
             if (cond.getExpressao().contains("msg.sender"))
                 usaMsgSender = true;
             if (cond.getExpressao().contains("msg.value"))
@@ -219,6 +298,9 @@ public class RPCBuilder {
         }
 
         for (FuncaoSolidity func : info.getFuncoes()) {
+            if (ehFuncaoSomenteLeitura(func)) {
+                continue;
+            }
             if (ehFuncaoConstrutora(func)) {
                 String nomeLugar = "parconstrutor";
                 if (!func.getParametros().isEmpty()) {
@@ -245,6 +327,9 @@ public class RPCBuilder {
 
     public void criarTransicoesFuncoes(ListasInfo info) {
         for (FuncaoSolidity func : info.getFuncoes()) {
+            if (ehFuncaoSomenteLeitura(func)) {
+                continue;
+            }
             String nomeTrans = ehFuncaoConstrutora(func) ? "construtor" : func.getNome();
             Transicao trans = new Transicao(proximoId("T"), nomeTrans, "");
             this.transicoes.add(trans);
@@ -255,6 +340,9 @@ public class RPCBuilder {
 
     public void criarArcosFluxoDados(ListasInfo info) {
         for (FuncaoSolidity func : info.getFuncoes()) {
+            if (ehFuncaoSomenteLeitura(func)) {
+                continue;
+            }
             Transicao trans = this.transicoesFunc.get(func.getNome());
             GerenciadorVariaveis gv = this.gerenciadoresLocais.get(func.getNome());
 
@@ -315,23 +403,53 @@ public class RPCBuilder {
                 continue;
             }
 
-            OperacaoSolidity opAtrib = buscarOperacaoVariavelNaFuncao(func.getNome(), var.getNome(), info);
+            if (ehArrayDinamicoLista(var)) {
+                this.arcos.add(new Arco(proximoId("A"), transConst.getId(), lugarVar.getId(), "1`[]"));
+                continue;
+            }
+
+            List<OperacaoSolidity> opsAtrib = buscarTodasOperacoesVariavelNaFuncao(func.getNome(), var.getNome(), info);
 
             if (ehVariavelIndexada(var)) {
-                if (opAtrib != null && opAtrib.getVariavelDestino().contains("[")) {
-                    String chaveSol = extrairIndiceAcesso(opAtrib.getVariavelDestino());
-                    String tipoIndiceSML = mapearTipoPrimitivoSML(var.getTipoIndice());
-                    String varChaveSML = resolverOperandoParaSML(chaveSol, tipoIndiceSML, gv, expressoesLocais, info);
-                    String valSML = traduzirExpressaoDireitaSML(opAtrib, var, null, gv, expressoesLocais, info);
+                List<String> tokensInit = new ArrayList<>();
+                List<String> chavesInit = new ArrayList<>();
 
+                for (OperacaoSolidity opAtrib : opsAtrib) {
+                    if (!opAtrib.getVariavelDestino().contains("[")) {
+                        continue;
+                    }
+                    if (var.isMapeamento2D()) {
+                        String[] indices = extrairIndicesAcesso2D(opAtrib.getVariavelDestino());
+                        if (indices != null) {
+                            String t1 = mapearTipoPrimitivoSML(var.getTipoIndice());
+                            String t2 = mapearTipoPrimitivoSML(var.getTipoIndice2());
+                            String k1 = traduzirIndiceParaSML(indices[0], t1, gv, expressoesLocais, info);
+                            String k2 = traduzirIndiceParaSML(indices[1], t2, gv, expressoesLocais, info);
+                            String valSML = traduzirExpressaoDireitaSML(opAtrib, var, null, gv, expressoesLocais, info);
+                            tokensInit.add("1`(" + k1 + ", " + k2 + ", " + valSML + ")");
+                            chavesInit.add("(" + k1 + ", " + k2 + ")");
+                        }
+                    } else {
+                        String chaveSol = extrairIndiceAcesso(opAtrib.getVariavelDestino());
+                        String tipoIndiceSML = mapearTipoPrimitivoSML(var.getTipoIndice());
+                        String varChaveSML = resolverOperandoParaSML(chaveSol, tipoIndiceSML, gv, expressoesLocais, info);
+                        String valSML = traduzirExpressaoDireitaSML(opAtrib, var, null, gv, expressoesLocais, info);
+
+                        tokensInit.add("1`(" + varChaveSML + ", " + valSML + ")");
+                        chavesInit.add(varChaveSML);
+                    }
+                }
+
+                if (!tokensInit.isEmpty()) {
                     this.arcos.add(new Arco(
                             proximoId("A"), transConst.getId(), lugarVar.getId(),
-                            "1`(" + varChaveSML + ", " + valSML + ")"));
-                    listasIniciais.add("[" + varChaveSML + "]");
+                            String.join(" ++ ", tokensInit)));
+                    listasIniciais.add("[" + String.join(", ", chavesInit) + "]");
                 } else {
                     listasIniciais.add("[]");
                 }
             } else {
+                OperacaoSolidity opAtrib = opsAtrib.isEmpty() ? null : opsAtrib.get(opsAtrib.size() - 1);
                 String valorSaida;
                 if (opAtrib != null) {
                     valorSaida = traduzirExpressaoDireitaSML(opAtrib, var, null, gv, expressoesLocais, info);
@@ -362,7 +480,14 @@ public class RPCBuilder {
 
         List<VariavelGlobal> varsUsadas = new ArrayList<>();
         Map<String, String> chavesSMLPorVar = new LinkedHashMap<>();
+        Map<String, String[]> chaves2DSMLPorVar = new LinkedHashMap<>();
         Map<String, String> valoresAntigosSMLPorVar = new LinkedHashMap<>();
+        List<String> clausulasGuarda = new ArrayList<>();
+        Map<String, String> condicoesBuscaArrayPorVar = new LinkedHashMap<>();
+        Map<String, String> elemBuscadoArrayPorVar = new LinkedHashMap<>();
+
+        int contadorChave2D = 0;
+        int contadorListaDin = 0;
 
         // 1ª Passada: Arcos de Entrada (LugarVar -> Transicao)
         for (VariavelGlobal var : info.getVariaveisGlobais()) {
@@ -378,7 +503,63 @@ public class RPCBuilder {
             varsUsadas.add(var);
             String exprEntrada;
 
-            if (ehVariavelIndexada(var)) {
+            if (ehArrayDinamicoLista(var)) {
+                String tipoListaSML = lugarVar.getColorSet();
+                String varLista = "ARR_" + (++contadorListaDin);
+                gv.registrarVariavelExplicita(var.getNome(), varLista, tipoListaSML);
+                valoresAntigosSMLPorVar.put(var.getNome(), varLista);
+                exprEntrada = "1`" + varLista;
+
+                // Se houver busca linear (for + if arr[i].campo == ...), resolve o elemento buscado
+                String elemBuscado = extrairElementoBuscaArrayDinamico(var, func.getNome(), gv, info);
+                if (elemBuscado != null) {
+                    elemBuscadoArrayPorVar.put(var.getNome(), elemBuscado);
+                    condicoesBuscaArrayPorVar.put(var.getNome(), "(mem " + varLista + " " + elemBuscado + ")");
+                }
+            } else if (var.isMapeamento2D()) {
+                String[] indicesSol = descobrirExpressoesIndice2D(var.getNome(), func.getNome(), info);
+                String t1 = mapearTipoPrimitivoSML(var.getTipoIndice());
+                String t2 = mapearTipoPrimitivoSML(var.getTipoIndice2());
+
+                String exprIdx1SML = traduzirIndiceParaSML(indicesSol[0], t1, gv, Collections.emptyMap(), info);
+                String exprIdx2SML = traduzirIndiceParaSML(indicesSol[1], t2, gv, Collections.emptyMap(), info);
+
+                String k1Var = exprIdx1SML;
+                if (!ehIdentificadorSimplesSML(exprIdx1SML)) {
+                    k1Var = "K_" + (++contadorChave2D);
+                    gv.registrarVariavelExplicita("__k2d_" + var.getNome() + "_1", k1Var, t1);
+                    clausulasGuarda.add(k1Var + " = (" + exprIdx1SML + ")");
+                }
+
+                String k2Var = exprIdx2SML;
+                if (!ehIdentificadorSimplesSML(exprIdx2SML)) {
+                    k2Var = "K_" + (++contadorChave2D);
+                    gv.registrarVariavelExplicita("__k2d_" + var.getNome() + "_2", k2Var, t2);
+                    clausulasGuarda.add(k2Var + " = (" + exprIdx2SML + ")");
+                }
+
+                String tipoValorSML = mapearTipoPrimitivoSML(var.getTipo());
+                String chaveAcessoCompleta = var.getNome() + "[" + indicesSol[0] + "][" + indicesSol[1] + "]";
+                String varValorAntigoSML = gv.obterOuAlocarVariavel(chaveAcessoCompleta, tipoValorSML);
+
+                chaves2DSMLPorVar.put(var.getNome(), new String[] { k1Var, k2Var });
+                valoresAntigosSMLPorVar.put(var.getNome(), varValorAntigoSML);
+                exprEntrada = "1`(" + k1Var + ", " + k2Var + ", " + varValorAntigoSML + ")";
+
+                // Registra metadados para subrede de inicialização sob demanda 2D
+                Set<String> varsNosIndices = new LinkedHashSet<>();
+                coletarVariaveisConhecidasNaExpressao(exprIdx1SML, gv, varsNosIndices);
+                coletarVariaveisConhecidasNaExpressao(exprIdx2SML, gv, varsNosIndices);
+                Map<String, String> tiposVars = new LinkedHashMap<>();
+                Map<String, String> mapaCor = gv.getMapaVariavelParaCor();
+                for (String v : varsNosIndices) {
+                    if (mapaCor.containsKey(v)) {
+                        tiposVars.put(v, mapaCor.get(v));
+                    }
+                }
+                this.acessos2D.add(new Acesso2D(
+                        var.getNome(), trans.getId(), exprIdx1SML, exprIdx2SML, varsNosIndices, tiposVars));
+            } else if (ehVariavelIndexada(var)) {
                 String chaveSol = descobrirExpressaoIndiceUsada(var.getNome(), func.getNome(), info);
                 String tipoIndiceSML = mapearTipoPrimitivoSML(var.getTipoIndice());
                 String varChaveSML = resolverOperandoParaSML(chaveSol, tipoIndiceSML, gv, Collections.emptyMap(), info);
@@ -400,28 +581,244 @@ public class RPCBuilder {
             this.arcos.add(new Arco(proximoId("A"), lugarVar.getId(), trans.getId(), exprEntrada));
         }
 
-        // Resolve variáveis locais declaradas dentro da função como expressões
-        // matemáticas SML
+        if (!clausulasGuarda.isEmpty()) {
+            String guardaExistente = trans.getGuard() != null ? trans.getGuard().trim() : "";
+            String novaClausula = String.join(" andalso ", clausulasGuarda);
+            if (guardaExistente.isEmpty()) {
+                trans.setGuard("[" + novaClausula + "]");
+            } else {
+                String semColchetes = guardaExistente.replaceAll("^\\[|\\]$", "").trim();
+                trans.setGuard("[" + semColchetes + " andalso " + novaClausula + "]");
+            }
+        }
+
+        // Resolve variáveis locais declaradas dentro da função como expressões matemáticas SML
         Map<String, String> expressoesLocais = construirMapaVariaveisLocais(func.getNome(), gv, info);
 
         // 2ª Passada: Arcos de Saída (Transicao -> LugarVar)
         for (VariavelGlobal var : varsUsadas) {
             Lugar lugarVar = this.lugaresVariaveis.get(var.getNome());
-            OperacaoSolidity op = buscarOperacaoVariavelNaFuncao(func.getNome(), var.getNome(), info);
-            String varChaveSML = chavesSMLPorVar.get(var.getNome());
             String varValorAntigoSML = valoresAntigosSMLPorVar.get(var.getNome());
 
+            if (ehArrayDinamicoLista(var)) {
+                String exprSaidaLista = construirExpressaoSaidaArrayDinamico(
+                        func, var, varValorAntigoSML, elemBuscadoArrayPorVar, condicoesBuscaArrayPorVar,
+                        gv, expressoesLocais, info);
+                this.arcos.add(new Arco(proximoId("A"), trans.getId(), lugarVar.getId(), exprSaidaLista));
+                continue;
+            }
+
+            OperacaoSolidity op = buscarOperacaoVariavelNaFuncao(func.getNome(), var.getNome(), info);
+            String varChaveSML = chavesSMLPorVar.get(var.getNome());
+            String[] varChaves2D = chaves2DSMLPorVar.get(var.getNome());
+
             String exprSaida = construirExpressaoSaidaVariavel(
-                    func, var, op, varChaveSML, varValorAntigoSML, gv, expressoesLocais, info);
+                    func, var, op, varChaveSML, varChaves2D, varValorAntigoSML,
+                    condicoesBuscaArrayPorVar, gv, expressoesLocais, info);
             this.arcos.add(new Arco(proximoId("A"), trans.getId(), lugarVar.getId(), exprSaida));
         }
     }
 
+    private boolean ehIdentificadorSimplesSML(String expr) {
+        return expr != null && expr.trim().matches("[A-Z][A-Z0-9_]*");
+    }
+
+    private void coletarVariaveisConhecidasNaExpressao(String expr, GerenciadorVariaveis gv, Set<String> destino) {
+        if (expr == null) return;
+        Map<String, String> mapaCor = gv.getMapaVariavelParaCor();
+        Matcher m = Pattern.compile("\\b([A-Z][A-Z0-9_]*)\\b").matcher(expr);
+        while (m.find()) {
+            String token = m.group(1);
+            if (mapaCor.containsKey(token)) {
+                destino.add(token);
+            }
+        }
+    }
+
     /**
-     * Constrói um mapa de variáveis locais da função para suas respectivas
-     * expressões matemáticas em SML
-     * (ex: "half" -> "(E div 2)", "remainder" -> "(E - (E div 2))").
+     * Traduz um índice de acesso (ex.: `uint8(c)`, `msg.sender`, `idProduto`) para SML.
+     * Converte casts de enum (ex.: `uint8(c)`) em chamadas `ord_<ENUM> <varSML>`.
      */
+    private String traduzirIndiceParaSML(
+            String exprIndice,
+            String tipoIndiceSML,
+            GerenciadorVariaveis gv,
+            Map<String, String> expressoesLocais,
+            ListasInfo info) {
+
+        String limpo = exprIndice.trim();
+        Matcher mCast = Pattern.compile("^u?int\\d*\\(([^()]+)\\)$").matcher(limpo);
+        if (mCast.matches()) {
+            String interno = mCast.group(1).trim();
+            String varInternaSML = gv.buscarVariavelSML(interno);
+            if (varInternaSML != null) {
+                String corInterna = gv.getMapaVariavelParaCor().get(varInternaSML);
+                if (corInterna != null && ehTipoEnumSML(corInterna, info)) {
+                    return "ord_" + corInterna + " " + varInternaSML;
+                }
+                return varInternaSML;
+            }
+            // Literal de enum como uint8(Cliente.C1)
+            if (interno.contains(".")) {
+                String[] partes = interno.split("\\.");
+                if (partes.length == 2) {
+                    for (EnumSolidity en : info.getEnums()) {
+                        if (en.getNome().equals(partes[0])) {
+                            int idx = en.getValores().indexOf(partes[1]);
+                            if (idx >= 0) return String.valueOf(idx);
+                        }
+                    }
+                }
+            }
+            return resolverOperandoParaSML(interno, tipoIndiceSML, gv, expressoesLocais, info);
+        }
+
+        return resolverOperandoParaSML(limpo, tipoIndiceSML, gv, expressoesLocais, info);
+    }
+
+    private boolean ehTipoEnumSML(String colorSet, ListasInfo info) {
+        if (colorSet == null || info == null || info.getEnums() == null) return false;
+        for (EnumSolidity en : info.getEnums()) {
+            if (en.getNome().equalsIgnoreCase(colorSet)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String extrairElementoBuscaArrayDinamico(
+            VariavelGlobal varArray, String nomeFuncao, GerenciadorVariaveis gv, ListasInfo info) {
+
+        StructSolidity struct = buscarStructPorNome(varArray.getTipo(), info);
+        for (Condicional cond : buscarCondicionaisDaFuncao(nomeFuncao, info)) {
+            if (!cond.getTipo().equalsIgnoreCase("if")) continue;
+            String expr = cond.getExpressao();
+            if (!expr.contains(varArray.getNome() + "[")) continue;
+
+            if (struct != null && !struct.getCampos().isEmpty()) {
+                List<String> valoresCampos = new ArrayList<>();
+                boolean todosEncontrados = true;
+                for (Map.Entry<String, String> campo : struct.getCampos().entrySet()) {
+                    String nomeCampo = campo.getKey();
+                    Pattern pCampo = Pattern.compile(
+                            Pattern.quote(varArray.getNome()) + "\\[[^\\]]+\\]\\." + Pattern.quote(nomeCampo)
+                                    + "\\s*==\\s*([a-zA-Z0-9_.]+)");
+                    Matcher m = pCampo.matcher(expr);
+                    if (m.find()) {
+                        String rhs = m.group(1).trim();
+                        String tipoCampoSML = mapearTipoPrimitivoSML(campo.getValue());
+                        valoresCampos.add(resolverOperandoParaSML(rhs, tipoCampoSML, gv, Collections.emptyMap(), info));
+                    } else {
+                        todosEncontrados = false;
+                        break;
+                    }
+                }
+                if (todosEncontrados && !valoresCampos.isEmpty()) {
+                    return valoresCampos.size() == 1
+                            ? valoresCampos.get(0)
+                            : "(" + String.join(", ", valoresCampos) + ")";
+                }
+            } else {
+                Pattern pElem = Pattern.compile(
+                        Pattern.quote(varArray.getNome()) + "\\[[^\\]]+\\]\\s*==\\s*([a-zA-Z0-9_.]+)");
+                Matcher m = pElem.matcher(expr);
+                if (m.find()) {
+                    String rhs = m.group(1).trim();
+                    String tipoElemSML = mapearTipoPrimitivoSML(varArray.getTipo());
+                    return resolverOperandoParaSML(rhs, tipoElemSML, gv, Collections.emptyMap(), info);
+                }
+            }
+        }
+        return null;
+    }
+
+    private String construirExpressaoSaidaArrayDinamico(
+            FuncaoSolidity func,
+            VariavelGlobal var,
+            String varListaSML,
+            Map<String, String> elemBuscadoPorVar,
+            Map<String, String> condicoesBuscaArrayPorVar,
+            GerenciadorVariaveis gv,
+            Map<String, String> expressoesLocais,
+            ListasInfo info) {
+
+        String tokenOriginal = "1`" + varListaSML;
+        String exprListaModificada = varListaSML;
+
+        List<OperacaoSolidity> ops = buscarTodasOperacoesVariavelNaFuncao(func.getNome(), var.getNome(), info);
+        boolean temPop = false;
+        OperacaoSolidity opPush = null;
+
+        for (OperacaoSolidity op : ops) {
+            if ("POP".equals(op.getOperador())) {
+                temPop = true;
+            } else if ("PUSH".equals(op.getOperador())) {
+                opPush = op;
+            }
+        }
+
+        if (temPop) {
+            String elemBuscado = elemBuscadoPorVar.get(var.getNome());
+            if (elemBuscado != null) {
+                exprListaModificada = "(remove_swap " + elemBuscado + " " + exprListaModificada + ")";
+            }
+        }
+
+        if (opPush != null && !opPush.getOperandos().isEmpty()) {
+            String argPush = opPush.getOperandos().get(0).trim();
+            String elemPushSML = traduzirConstrutorStructOuExprSML(argPush, var.getTipo(), gv, expressoesLocais, info);
+            exprListaModificada = "(sml_append " + exprListaModificada + " [" + elemPushSML + "])";
+        }
+
+        if (exprListaModificada.equals(varListaSML)) {
+            return tokenOriginal;
+        }
+
+        String tokenModificado = "1`" + exprListaModificada;
+        String condCompleta = construirCondicaoCombinadaSML(
+                func.getNome(), condicoesBuscaArrayPorVar, gv, expressoesLocais, info);
+
+        if (condCompleta == null || condCompleta.isEmpty()) {
+            return tokenModificado;
+        }
+        return "if " + condCompleta + " then " + tokenModificado + " else " + tokenOriginal;
+    }
+
+    private String traduzirConstrutorStructOuExprSML(
+            String exprSol,
+            String tipoAlvoSol,
+            GerenciadorVariaveis gv,
+            Map<String, String> expressoesLocais,
+            ListasInfo info) {
+
+        String limpo = exprSol.trim();
+        StructSolidity struct = buscarStructPorNome(tipoAlvoSol, info);
+        if (struct != null) {
+            Matcher m = Pattern.compile("^" + Pattern.quote(struct.getNome()) + "\\s*\\((.*)\\)$").matcher(limpo);
+            if (m.matches()) {
+                String[] args = m.group(1).split(",");
+                List<String> tiposCampos = new ArrayList<>(struct.getCampos().values());
+                List<String> elemsSML = new ArrayList<>();
+                for (int i = 0; i < args.length; i++) {
+                    String tipoC = (i < tiposCampos.size()) ? mapearTipoPrimitivoSML(tiposCampos.get(i)) : "UINT";
+                    elemsSML.add(resolverOperandoParaSML(args[i].trim(), tipoC, gv, expressoesLocais, info));
+                }
+                return elemsSML.size() == 1 ? elemsSML.get(0) : "(" + String.join(", ", elemsSML) + ")";
+            }
+        }
+        return traduzirExpressaoMatematicaSML(limpo, mapearTipoPrimitivoSML(tipoAlvoSol), gv, expressoesLocais, info);
+    }
+
+    private StructSolidity buscarStructPorNome(String nome, ListasInfo info) {
+        if (nome == null || info == null || info.getStructs() == null) return null;
+        for (StructSolidity st : info.getStructs()) {
+            if (st.getNome().equalsIgnoreCase(nome.trim())) {
+                return st;
+            }
+        }
+        return null;
+    }
+
     private Map<String, String> construirMapaVariaveisLocais(
             String nomeFuncao, GerenciadorVariaveis gv, ListasInfo info) {
 
@@ -436,10 +833,19 @@ public class RPCBuilder {
             if (ehVariavelGlobalDoContrato(destLimpo, info) || ehVariavelEspecialMsg(destLimpo)) {
                 continue;
             }
+            if ("PUSH".equals(op.getOperador()) || "POP".equals(op.getOperador())) {
+                continue;
+            }
 
             String rhsSol = op.getOperandos().isEmpty()
                     ? op.getOperador()
                     : op.getOperandos().get(op.getOperandos().size() - 1);
+
+            // Ignora variáveis auxiliares de busca linear (index = type(uint256).max, i = 0, index = i)
+            if (rhsSol.contains("type(") || (destLimpo.equals("i") && rhsSol.equals("0"))
+                    || (destLimpo.equals("index") && rhsSol.equals("i"))) {
+                continue;
+            }
 
             String exprSML = traduzirExpressaoMatematicaSML(rhsSol, "UINT", gv, expressoesLocais, info);
             if (exprSML.contains("+") || exprSML.contains("-") || exprSML.contains("*")
@@ -516,8 +922,11 @@ public class RPCBuilder {
                     ? "1`" + argsSML.get(0)
                     : "1`(" + String.join(", ", argsSML) + ")";
 
-            List<Condicional> conds = buscarCondicionaisDaFuncao(funcEscopo, info);
-            String exprArcoChamada = aplicarCondicionaisEmChamada(tokenChamada, conds, gv, expressoesLocais, info);
+            String condCompleta = construirCondicaoCombinadaSML(
+                    funcEscopo, Collections.emptyMap(), gv, expressoesLocais, info);
+            String exprArcoChamada = (condCompleta == null || condCompleta.isEmpty())
+                    ? tokenChamada
+                    : "if " + condCompleta + " then " + tokenChamada + " else empty";
 
             this.arcos.add(new Arco(
                     proximoId("A"), transChamadora.getId(), lugarDestino.getId(), exprArcoChamada));
@@ -533,7 +942,11 @@ public class RPCBuilder {
         int totalIndexadas = this.variaveisIndexadas.size();
         List<Arco> arcosAtuais = new ArrayList<>(this.arcos);
 
+        // 1. Subrede de inicialização para variáveis indexadas 1D
         for (VariavelGlobal varIndexada : this.variaveisIndexadas) {
+            if (varIndexada.isMapeamento2D()) {
+                continue;
+            }
             Lugar lugarMap = this.lugaresVariaveis.get(varIndexada.getNome());
             if (lugarMap == null)
                 continue;
@@ -589,6 +1002,81 @@ public class RPCBuilder {
                 this.arcos.add(new Arco(
                         proximoId("A"), transInit.getId(), lugarMap.getId(), exprNovoElemento));
             }
+        }
+
+        // 2. Subrede de inicialização para variáveis indexadas 2D (mapping aninhado)
+        int init2DSeq = 0;
+        for (Acesso2D acesso : this.acessos2D) {
+            VariavelGlobal varIndexada = null;
+            for (VariavelGlobal v : this.variaveisIndexadas) {
+                if (v.getNome().equals(acesso.nomeVar)) {
+                    varIndexada = v;
+                    break;
+                }
+            }
+            if (varIndexada == null) continue;
+
+            Lugar lugarMap = this.lugaresVariaveis.get(varIndexada.getNome());
+            if (lugarMap == null) continue;
+
+            // Encontra o(s) arco(s) de entrada na transição que fornecem as variáveis usadas nos índices
+            List<Arco> arcosFornecedores = new ArrayList<>();
+            for (Arco a : arcosAtuais) {
+                if (!a.getTargetId().equals(acesso.idTransicao) || a.getSourceId().equals(lugarMap.getId())) {
+                    continue;
+                }
+                for (String v : acesso.varsUsadas) {
+                    if (expressaoContemVariavelSML(a.getExpression(), v)) {
+                        arcosFornecedores.add(a);
+                        break;
+                    }
+                }
+            }
+            if (arcosFornecedores.isEmpty()) continue;
+
+            StringBuilder sigFornecedores = new StringBuilder();
+            for (Arco af : arcosFornecedores) {
+                sigFornecedores.append(af.getSourceId()).append(",");
+            }
+            String chaveUnica = varIndexada.getNome() + ":" + sigFornecedores
+                    + ":" + acesso.exprIdx1SML + ":" + acesso.exprIdx2SML;
+            if (initsCriados.contains(chaveUnica)) continue;
+            initsCriados.add(chaveUnica);
+
+            int posNaTupla = this.indiceVariavelNaTupla.get(varIndexada.getNome());
+            String varListaAlvo = this.variavelListaPorVar.get(varIndexada.getNome());
+            String tipoListaAlvo = this.tipoListaPorVar.get(varIndexada.getNome());
+            String valorPadraoElem = obterValorPadraoPrimitivo(varIndexada.getTipo(), info);
+
+            String parChaves = "(" + acesso.exprIdx1SML + ", " + acesso.exprIdx2SML + ")";
+            String nomeTransInit = "init_" + varIndexada.getNome() + "_" + (++init2DSeq);
+            String guardaSML = "[not (mem " + varListaAlvo + " " + parChaves + ")]";
+
+            Transicao transInit = new Transicao(proximoId("T"), nomeTransInit, guardaSML);
+            this.transicoes.add(transInit);
+
+            GerenciadorVariaveis gvInit = new GerenciadorVariaveis();
+            gvInit.registrarVariavelExplicita(varListaAlvo, varListaAlvo, tipoListaAlvo);
+            for (Map.Entry<String, String> tv : acesso.tiposVars.entrySet()) {
+                gvInit.registrarVariavelExplicita(tv.getKey(), tv.getKey(), tv.getValue());
+            }
+            this.gerenciadoresLocais.put(nomeTransInit, gvInit);
+
+            for (Arco af : arcosFornecedores) {
+                this.arcos.add(new Arco(proximoId("A"), af.getSourceId(), transInit.getId(), af.getExpression()));
+                this.arcos.add(new Arco(proximoId("A"), transInit.getId(), af.getSourceId(), af.getExpression()));
+            }
+
+            String exprConsumoChaves = construirTuplaListasConsumo(totalIndexadas);
+            String exprProducaoChaves = construirTuplaListasAtualizada(totalIndexadas, posNaTupla, parChaves);
+            this.arcos.add(new Arco(
+                    proximoId("A"), this.lugarChavesInit.getId(), transInit.getId(), exprConsumoChaves));
+            this.arcos.add(new Arco(
+                    proximoId("A"), transInit.getId(), this.lugarChavesInit.getId(), exprProducaoChaves));
+
+            String exprNovoElemento = "1`(" + acesso.exprIdx1SML + ", " + acesso.exprIdx2SML + ", " + valorPadraoElem + ")";
+            this.arcos.add(new Arco(
+                    proximoId("A"), transInit.getId(), lugarMap.getId(), exprNovoElemento));
         }
     }
 
@@ -672,14 +1160,21 @@ public class RPCBuilder {
             VariavelGlobal var,
             OperacaoSolidity op,
             String varChaveSML,
+            String[] varChaves2D,
             String varValorAntigoSML,
+            Map<String, String> condicoesBuscaArrayPorVar,
             GerenciadorVariaveis gv,
             Map<String, String> expressoesLocais,
             ListasInfo info) {
 
-        String tokenOriginal = ehVariavelIndexada(var)
-                ? "1`(" + varChaveSML + ", " + varValorAntigoSML + ")"
-                : "1`" + varValorAntigoSML;
+        String tokenOriginal;
+        if (var.isMapeamento2D() && varChaves2D != null) {
+            tokenOriginal = "1`(" + varChaves2D[0] + ", " + varChaves2D[1] + ", " + varValorAntigoSML + ")";
+        } else if (ehVariavelIndexada(var)) {
+            tokenOriginal = "1`(" + varChaveSML + ", " + varValorAntigoSML + ")";
+        } else {
+            tokenOriginal = "1`" + varValorAntigoSML;
+        }
 
         if (op == null) {
             return tokenOriginal;
@@ -687,7 +1182,9 @@ public class RPCBuilder {
 
         String novoValorSML = traduzirExpressaoDireitaSML(op, var, varValorAntigoSML, gv, expressoesLocais, info);
         String tokenModificado;
-        if (ehVariavelIndexada(var)) {
+        if (var.isMapeamento2D() && varChaves2D != null) {
+            tokenModificado = "1`(" + varChaves2D[0] + ", " + varChaves2D[1] + ", " + novoValorSML + ")";
+        } else if (ehVariavelIndexada(var)) {
             tokenModificado = "1`(" + varChaveSML + ", " + novoValorSML + ")";
         } else {
             if (novoValorSML.contains("+") || novoValorSML.contains("-")
@@ -699,36 +1196,77 @@ public class RPCBuilder {
             }
         }
 
-        List<Condicional> conds = buscarCondicionaisDaFuncao(func.getNome(), info);
-        if (conds.isEmpty()) {
+        String condCompleta = construirCondicaoCombinadaSML(
+                func.getNome(), condicoesBuscaArrayPorVar, gv, expressoesLocais, info);
+        if (condCompleta == null || condCompleta.isEmpty()) {
             return tokenModificado;
         }
 
-        Condicional c = conds.get(0);
-        String condSML = traduzirCondicaoParaSML(c.getExpressao(), gv, expressoesLocais, info);
-        if (c.getTipo().equalsIgnoreCase("if_revert") || c.getTipo().equalsIgnoreCase("if")) {
-            return "if " + condSML + " then " + tokenOriginal + " else " + tokenModificado;
-        } else {
-            return "if " + condSML + " then " + tokenModificado + " else " + tokenOriginal;
-        }
+        return "if " + condCompleta + " then " + tokenModificado + " else " + tokenOriginal;
     }
 
-    private String aplicarCondicionaisEmChamada(
-            String tokenChamada,
-            List<Condicional> conds,
+    /**
+     * Combina todas as pré-condições (`require`, `assert`, `if_revert`) de uma função
+     * em uma única expressão booleana Standard ML usando `andalso`.
+     */
+    private String construirCondicaoCombinadaSML(
+            String nomeFuncao,
+            Map<String, String> condicoesBuscaArrayPorVar,
             GerenciadorVariaveis gv,
             Map<String, String> expressoesLocais,
             ListasInfo info) {
+
+        List<Condicional> conds = buscarCondicionaisDaFuncao(nomeFuncao, info);
         if (conds.isEmpty()) {
-            return tokenChamada;
+            return "";
         }
-        Condicional c = conds.get(0);
-        String condSML = traduzirCondicaoParaSML(c.getExpressao(), gv, expressoesLocais, info);
-        if (c.getTipo().equalsIgnoreCase("if_revert") || c.getTipo().equalsIgnoreCase("if")) {
-            return "if " + condSML + " then empty else " + tokenChamada;
-        } else {
-            return "if " + condSML + " then " + tokenChamada + " else empty";
+
+        List<String> partes = new ArrayList<>();
+        for (Condicional c : conds) {
+            String exprBruta = c.getExpressao() != null ? c.getExpressao().trim() : "";
+            if (exprBruta.isEmpty()) continue;
+
+            // Ignora o `if` interno de busca linear em array dinâmico (tratado pelo `require(index != type(...))`)
+            if (c.getTipo().equalsIgnoreCase("if") && ehCondicaoBuscaArrayDinamico(exprBruta)) {
+                continue;
+            }
+
+            // Traduz `require(index != type(uint256).max)` para `(mem ARR_x elem)`
+            if ((c.getTipo().equalsIgnoreCase("require") || c.getTipo().equalsIgnoreCase("assert"))
+                    && exprBruta.contains("index") && exprBruta.contains("type(")
+                    && !condicoesBuscaArrayPorVar.isEmpty()) {
+                partes.addAll(condicoesBuscaArrayPorVar.values());
+                continue;
+            }
+
+            String condSML = traduzirCondicaoParaSML(exprBruta, gv, expressoesLocais, info);
+            if (c.getTipo().equalsIgnoreCase("if_revert") || c.getTipo().equalsIgnoreCase("if")) {
+                partes.add("(not (" + condSML + "))");
+            } else {
+                partes.add("(" + condSML + ")");
+            }
         }
+
+        if (partes.isEmpty()) {
+            return "";
+        }
+        if (partes.size() == 1) {
+            String unica = partes.get(0);
+            if (unica.startsWith("(") && unica.endsWith(")")) {
+                return unica.substring(1, unica.length() - 1);
+            }
+            return unica;
+        }
+        return String.join(" andalso ", partes);
+    }
+
+    private boolean ehCondicaoBuscaArrayDinamico(String expr) {
+        for (String nomeArr : this.arraysDinamicosLista) {
+            if (expr.contains(nomeArr + "[")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String traduzirExpressaoDireitaSML(
@@ -759,12 +1297,6 @@ public class RPCBuilder {
         }
     }
 
-    /**
-     * Tokeniza e traduz expressões matemáticas do Solidity (ex: "balanceA + half",
-     * "amount / 2")
-     * para Standard ML do CPN Tools, substituindo variáveis locais e convertendo
-     * "/" para "div" e "%" para "mod".
-     */
     private String traduzirExpressaoMatematicaSML(
             String exprSol,
             String tipoPadraoSML,
@@ -776,7 +1308,6 @@ public class RPCBuilder {
             return "0";
         String limpa = exprSol.trim();
 
-        // Se a expressão inteira já for uma variável conhecida ou local, retorna direto
         if (expressoesLocais != null && expressoesLocais.containsKey(limpa)) {
             return expressoesLocais.get(limpa);
         }
@@ -819,11 +1350,6 @@ public class RPCBuilder {
         return sb.toString().trim();
     }
 
-    /**
-     * Divide uma expressão matemática nos operadores (+, -, *, /, %, (, )),
-     * preservando intactos acessos indexados entre colchetes como
-     * "pesoEleitor[msg.sender]".
-     */
     private List<String> tokenizarExpressaoMatematica(String expr) {
         List<String> tokens = new ArrayList<>();
         StringBuilder atual = new StringBuilder();
@@ -855,6 +1381,16 @@ public class RPCBuilder {
         return tokens;
     }
 
+    /**
+     * Substitui um identificador/expressão Solidity por seu símbolo SML respeitando fronteiras
+     * de identificador (evita corromper substrings como `i` dentro de `uint256`).
+     */
+    private String substituirRespeitandoFronteiras(String texto, String alvo, String substituto) {
+        if (alvo == null || alvo.isEmpty()) return texto;
+        String padrao = "(?<![A-Za-z0-9_])" + Pattern.quote(alvo) + "(?![A-Za-z0-9_])";
+        return texto.replaceAll(padrao, Matcher.quoteReplacement(substituto));
+    }
+
     private String traduzirCondicaoParaSML(
             String exprSol,
             GerenciadorVariaveis gv,
@@ -862,32 +1398,40 @@ public class RPCBuilder {
             ListasInfo info) {
 
         String s = exprSol.trim();
-        s = s.replace("==", "=").replace("!=", "<>");
+        s = s.replace("&&", " andalso ")
+                .replace("||", " orelse ")
+                .replace("==", "=")
+                .replace("!=", "<>")
+                .replace("address(0)", "\"0x0\"");
 
         // 1. Substitui variáveis locais caso estejam presentes na condição
         if (expressoesLocais != null) {
             List<Map.Entry<String, String>> locaisOrd = new ArrayList<>(expressoesLocais.entrySet());
             locaisOrd.sort((a, b) -> Integer.compare(b.getKey().length(), a.getKey().length()));
             for (Map.Entry<String, String> entry : locaisOrd) {
-                if (s.contains(entry.getKey())) {
-                    s = s.replace(entry.getKey(), entry.getValue());
-                }
+                s = substituirRespeitandoFronteiras(s, entry.getKey(), entry.getValue());
             }
         }
 
-        // 2. Substitui variáveis do GerenciadorVariaveis ordenadas da maior para a
-        // menor
+        // 2. Substitui variáveis do GerenciadorVariaveis ordenadas da maior para a menor
         List<Map.Entry<String, String>> entradas = new ArrayList<>(gv.getMapaSolidityParaSML().entrySet());
         entradas.sort((a, b) -> Integer.compare(b.getKey().length(), a.getKey().length()));
 
         for (Map.Entry<String, String> entry : entradas) {
             String solVar = entry.getKey();
             String smlVar = entry.getValue();
-            if (s.contains(solVar)) {
+            if (solVar.startsWith("__")) continue;
+            if (solVar.contains("[")) {
+                // Expressões indexadas (ex.: pedidosParaCozinha[uint8(c)][uint8(p)]) têm colchetes no fim
                 s = s.replace(solVar, smlVar);
+            } else {
+                s = substituirRespeitandoFronteiras(s, solVar, smlVar);
             }
         }
-        return s;
+
+        // Converte negação booleana `!X` para `not (X)`
+        s = s.replaceAll("!\\s*([A-Za-z0-9_]+)", "not ($1)");
+        return s.trim();
     }
 
     private String resolverOperandoParaSML(
@@ -906,6 +1450,9 @@ public class RPCBuilder {
         }
         if (limpo.matches("\\d+") || limpo.equals("true") || limpo.equals("false")) {
             return limpo;
+        }
+        if (limpo.equals("address(0)")) {
+            return "\"0x0\"";
         }
         if (limpo.contains(".")) {
             String[] partes = limpo.split("\\.");
@@ -926,6 +1473,14 @@ public class RPCBuilder {
 
     private String obterColorSetVariavel(VariavelGlobal var) {
         String tipoBase = mapearTipoPrimitivoSML(var.getTipo());
+        if (ehArrayDinamicoLista(var)) {
+            return tipoBase + "_LIST";
+        }
+        if (var.isMapeamento2D()) {
+            String t1 = mapearTipoPrimitivoSML(var.getTipoIndice());
+            String t2 = mapearTipoPrimitivoSML(var.getTipoIndice2());
+            return t1 + "x" + t2 + "x" + tipoBase;
+        }
         if (ehVariavelIndexada(var)) {
             String tipoIndice = mapearTipoPrimitivoSML(var.getTipoIndice());
             return tipoIndice + "x" + tipoBase;
@@ -1050,12 +1605,10 @@ public class RPCBuilder {
 
     private boolean pertenceAVariavel(String expressao, String nomeVar) {
         String e = expressao.trim();
-        if (e.equals(nomeVar) || e.startsWith(nomeVar + "["))
+        if (e.equals(nomeVar) || e.startsWith(nomeVar + "[") || e.startsWith(nomeVar + "."))
             return true;
-        // Verifica se nomeVar aparece como token dentro de uma expressão aritmética
-        // (ex: "balanceA+half")
         for (String tk : tokenizarExpressaoMatematica(e)) {
-            if (tk.equals(nomeVar) || tk.startsWith(nomeVar + "[")) {
+            if (tk.equals(nomeVar) || tk.startsWith(nomeVar + "[") || tk.startsWith(nomeVar + ".")) {
                 return true;
             }
         }
@@ -1064,15 +1617,22 @@ public class RPCBuilder {
 
     private OperacaoSolidity buscarOperacaoVariavelNaFuncao(
             String nomeFuncao, String nomeVar, ListasInfo info) {
+        List<OperacaoSolidity> todas = buscarTodasOperacoesVariavelNaFuncao(nomeFuncao, nomeVar, info);
+        return todas.isEmpty() ? null : todas.get(0);
+    }
+
+    private List<OperacaoSolidity> buscarTodasOperacoesVariavelNaFuncao(
+            String nomeFuncao, String nomeVar, ListasInfo info) {
+        List<OperacaoSolidity> lista = new ArrayList<>();
         for (OperacaoSolidity op : info.getOperacoes()) {
             if (op.getNomeFuncao().equals(nomeFuncao)) {
                 String dest = op.getVariavelDestino().trim();
                 if (dest.equals(nomeVar) || dest.startsWith(nomeVar + "[")) {
-                    return op;
+                    lista.add(op);
                 }
             }
         }
-        return null;
+        return lista;
     }
 
     private String descobrirExpressaoIndiceUsada(String nomeVar, String nomeFuncao, ListasInfo info) {
@@ -1100,6 +1660,34 @@ public class RPCBuilder {
         return "msg.sender";
     }
 
+    private String[] descobrirExpressoesIndice2D(String nomeVar, String nomeFuncao, ListasInfo info) {
+        String padrao = nomeVar + "[";
+        for (OperacaoSolidity op : info.getOperacoes()) {
+            if (op.getNomeFuncao().equals(nomeFuncao)) {
+                if (op.getVariavelDestino().contains(padrao)) {
+                    int idx = op.getVariavelDestino().indexOf(padrao);
+                    String[] res = extrairIndicesAcesso2D(op.getVariavelDestino().substring(idx));
+                    if (res != null) return res;
+                }
+                for (String oper : op.getOperandos()) {
+                    if (oper.contains(padrao)) {
+                        int idx = oper.indexOf(padrao);
+                        String[] res = extrairIndicesAcesso2D(oper.substring(idx));
+                        if (res != null) return res;
+                    }
+                }
+            }
+        }
+        for (Condicional cond : info.getCondicionais()) {
+            if (cond.getNomeFuncao().equals(nomeFuncao) && cond.getExpressao().contains(padrao)) {
+                int idx = cond.getExpressao().indexOf(padrao);
+                String[] res = extrairIndicesAcesso2D(cond.getExpressao().substring(idx));
+                if (res != null) return res;
+            }
+        }
+        return new String[] { "0", "0" };
+    }
+
     private String extrairIndiceAcesso(String exprComColchetes) {
         int abre = exprComColchetes.indexOf('[');
         int fecha = exprComColchetes.indexOf(']', abre);
@@ -1107,6 +1695,21 @@ public class RPCBuilder {
             return exprComColchetes.substring(abre + 1, fecha).trim();
         }
         return exprComColchetes;
+    }
+
+    private String[] extrairIndicesAcesso2D(String exprComColchetes) {
+        int abre1 = exprComColchetes.indexOf('[');
+        if (abre1 == -1) return null;
+        int fecha1 = exprComColchetes.indexOf(']', abre1);
+        if (fecha1 == -1) return null;
+        int abre2 = exprComColchetes.indexOf('[', fecha1 + 1);
+        if (abre2 == -1) return null;
+        int fecha2 = exprComColchetes.indexOf(']', abre2);
+        if (fecha2 == -1) return null;
+        return new String[] {
+                exprComColchetes.substring(abre1 + 1, fecha1).trim(),
+                exprComColchetes.substring(abre2 + 1, fecha2).trim()
+        };
     }
 
     private List<Condicional> buscarCondicionaisDaFuncao(String nomeFuncao, ListasInfo info) {
